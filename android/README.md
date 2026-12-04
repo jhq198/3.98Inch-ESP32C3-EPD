@@ -15,6 +15,7 @@
 ```
 
 在 Linux 或 macOS 将 `.\gradlew.bat` 换成 `./gradlew`。构建产物位于 `app/build/outputs/apk/release/app-release-unsigned.apk`。本地调试可执行 `:app:assembleDebug`。
+GitHub Actions 会在 CI 中构建并上传 `android-debug-apk` 制品，可从对应工作流运行的 Artifacts 下载调试 APK。
 
 ### 签名发布
 
