@@ -16,6 +16,7 @@ public final class CoreChecks {
         configuration();
         wifiScan();
         pixels();
+        filters();
         upload();
         System.out.println("BLE frames, configuration, Wi-Fi scan, 2bpp packing, diffusion and upload checks passed.");
     }
@@ -239,6 +240,61 @@ public final class CoreChecks {
         check(oldPreview[0] == R39Photo.PALETTE[2] &&
                 oldPreview[3] == R39Photo.PALETTE[2] && oldPreview[4] == R39Photo.PALETTE[13],
                 "existing 4×4 colour images still decode");
+    }
+
+    private static void filters() {
+        int width = PhotoCodec.WIDTH, height = PhotoCodec.HEIGHT;
+        int[] pixels = new int[width * height];
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                int r = x * 255 / (width - 1);
+                int g = y * 255 / (height - 1);
+                int b = (x + y) * 255 / (width + height - 2);
+                pixels[y * width + x] = 0xff000000 | (r << 16) | (g << 8) | b;
+            }
+        }
+        PhotoCodec.Result floyd = PhotoCodec.convert(pixels, 0, PhotoCodec.Dither.FLOYD_STEINBERG);
+        PhotoCodec.Result jarvis = PhotoCodec.convert(pixels, 0, PhotoCodec.Dither.JARVIS);
+        PhotoCodec.Result bayer4 = PhotoCodec.convert(pixels, 0, PhotoCodec.Dither.BAYER_4X4);
+        PhotoCodec.Result bayer8 = PhotoCodec.convert(pixels, 0, PhotoCodec.Dither.BAYER_8X8);
+        PhotoCodec.Result none = PhotoCodec.convert(pixels, 0, PhotoCodec.Dither.NONE);
+        check(!Arrays.equals(floyd.packed(), jarvis.packed()), "Jarvis differs from Floyd–Steinberg");
+        check(!Arrays.equals(bayer4.packed(), none.packed()), "Bayer 4×4 dithers a smooth gradient");
+        check(!Arrays.equals(bayer4.packed(), bayer8.packed()), "Bayer 4×4 differs from Bayer 8×8");
+        check(!Arrays.equals(bayer4.packed(), floyd.packed()), "ordered and diffused dither differ");
+        for (PhotoCodec.Result result : new PhotoCodec.Result[]{floyd, jarvis, bayer4, bayer8, none}) {
+            check(Arrays.equals(result.preview(), PhotoCodec.unpackPreview(result.packed(), 0)),
+                    "dither preview matches packed pixels");
+            for (int color : result.preview()) {
+                check(color == BLACK || color == WHITE || color == YELLOW || color == RED,
+                        "dither output stays on the four-colour palette");
+            }
+        }
+        PhotoCodec.Result mono = PhotoCodec.convert(pixels, 0, PhotoCodec.Dither.NONE,
+                PhotoCodec.Filter.MONO);
+        for (int color : mono.preview()) {
+            check(color == BLACK || color == WHITE, "MONO filter yields only black and white");
+        }
+        PhotoCodec.Result plain = PhotoCodec.convert(pixels, 0, PhotoCodec.Dither.NONE,
+                PhotoCodec.Filter.NONE);
+        PhotoCodec.Result vivid = PhotoCodec.convert(pixels, 0, PhotoCodec.Dither.NONE,
+                PhotoCodec.Filter.VIVID);
+        PhotoCodec.Result warm = PhotoCodec.convert(pixels, 0, PhotoCodec.Dither.NONE,
+                PhotoCodec.Filter.WARM);
+        PhotoCodec.Result cool = PhotoCodec.convert(pixels, 0, PhotoCodec.Dither.NONE,
+                PhotoCodec.Filter.COOL);
+        check(!Arrays.equals(plain.packed(), vivid.packed()), "Vivid filter changes the result");
+        check(!Arrays.equals(warm.packed(), cool.packed()), "Warm and cool filters differ");
+        check(Arrays.equals(PhotoCodec.convert(pixels, 0, PhotoCodec.Dither.FLOYD_STEINBERG).packed(),
+                        PhotoCodec.convert(pixels, 0, PhotoCodec.Dither.FLOYD_STEINBERG,
+                                PhotoCodec.Filter.NONE).packed()),
+                "legacy convert overload defaults to the original filter");
+        for (PhotoCodec.Filter filter : PhotoCodec.Filter.values()) {
+            PhotoCodec.Result result = PhotoCodec.convert(pixels, 0, PhotoCodec.Dither.FLOYD_STEINBERG, filter);
+            check(result.packed().length == PhotoCodec.BYTE_COUNT, "filter " + filter + " keeps photo size");
+            check(Arrays.equals(result.preview(), PhotoCodec.unpackPreview(result.packed(), 0)),
+                    "filter " + filter + " preview round trip");
+        }
     }
 
     private static void upload() throws Exception {

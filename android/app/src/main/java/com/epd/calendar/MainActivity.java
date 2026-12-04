@@ -96,16 +96,22 @@ public final class MainActivity extends Activity {
     private boolean noticeError;
 
     private Uri source;
+    private Bitmap sourceBitmap;
+    private boolean sourceLoading;
     private PhotoCodec.Result prepared;
     private Bitmap preview;
     private Bitmap pendingPreview;
-    private int imageTurns;
+    private final PhotoEditorView.EditorState editState = new PhotoEditorView.EditorState();
+    private PhotoCodec.Filter filter = PhotoCodec.Filter.NONE;
+    private boolean showOriginal = true;
+    private PhotoEditorView editorView;
     private int selectedSlot = -1;
     private int imageVersion;
-    private boolean crop = true;
     private boolean preparing;
     private PhotoCodec.Dither dither = PhotoCodec.Dither.FLOYD_STEINBERG;
     private Future<?> imageTask;
+    private final Runnable editorCommit = () -> { if (!destroyed) prepareImage(); };
+    private boolean renderWhenIdle;
     private boolean uploading;
     private boolean committing;
     private int uploadOffset;
@@ -158,10 +164,21 @@ public final class MainActivity extends Activity {
             source = Build.VERSION.SDK_INT >= 33
                     ? savedInstanceState.getParcelable("source", Uri.class)
                     : savedInstanceState.getParcelable("source");
-            imageTurns = savedInstanceState.getInt("imageTurns");
             selectedSlot = savedInstanceState.getInt("slot", -1);
-            crop = savedInstanceState.getBoolean("crop", true);
-            dither = PhotoCodec.Dither.values()[savedInstanceState.getInt("dither")];
+            editState.scale = savedInstanceState.getFloat("editScale", 1f);
+            editState.rotation = savedInstanceState.getFloat("editRotation", 0f);
+            editState.offsetX = savedInstanceState.getFloat("editOffsetX", 0f);
+            editState.offsetY = savedInstanceState.getFloat("editOffsetY", 0f);
+            editState.crop = savedInstanceState.getBoolean("crop", true);
+            showOriginal = savedInstanceState.getBoolean("showOriginal", true);
+            int filterIndex = savedInstanceState.getInt("filter", 0);
+            if (filterIndex >= 0 && filterIndex < PhotoCodec.Filter.values().length) {
+                filter = PhotoCodec.Filter.values()[filterIndex];
+            }
+            int ditherIndex = savedInstanceState.getInt("dither", 0);
+            if (ditherIndex >= 0 && ditherIndex < PhotoCodec.Dither.values().length) {
+                dither = PhotoCodec.Dither.values()[ditherIndex];
+            }
         }
         configureLayout();
         if (source != null) prepareImage();
@@ -171,9 +188,14 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putInt("tab", tab);
         state.putParcelable("source", source);
-        state.putInt("imageTurns", imageTurns);
         state.putInt("slot", selectedSlot);
-        state.putBoolean("crop", crop);
+        state.putFloat("editScale", editState.scale);
+        state.putFloat("editRotation", editState.rotation);
+        state.putFloat("editOffsetX", editState.offsetX);
+        state.putFloat("editOffsetY", editState.offsetY);
+        state.putBoolean("crop", editState.crop);
+        state.putBoolean("showOriginal", showOriginal);
+        state.putInt("filter", filter.ordinal());
         state.putInt("dither", dither.ordinal());
         super.onSaveInstanceState(state);
     }
@@ -226,6 +248,7 @@ public final class MainActivity extends Activity {
         progressLabel = null;
         progressBar = null;
         epdStatus = null;
+        editorView = null;
         root.removeAllViews();
 
         LinearLayout header = views.row();
@@ -366,6 +389,22 @@ public final class MainActivity extends Activity {
         parent.addView(row, -1, -2);
     }
 
+    private void choicesWrapped(LinearLayout parent, String[] labels, int selected,
+                                boolean enabled, java.util.function.IntConsumer onSelected) {
+        for (int start = 0; start < labels.length; start += 4) {
+            int end = Math.min(start + 4, labels.length);
+            LinearLayout row = views.row();
+            for (int i = start; i < end; i++) {
+                int choice = i;
+                if (i > start) views.gap(row, 6);
+                views.equal(row, views.button(labels[i], false, selected == i, enabled,
+                        () -> onSelected.accept(choice)));
+            }
+            parent.addView(row, -1, -2);
+            if (end < labels.length) views.gap(parent, 6);
+        }
+    }
+
     private void devicePage() {
         LinearLayout card = views.card(content, "蓝牙设备");
         if (connected()) {
@@ -486,7 +525,8 @@ public final class MainActivity extends Activity {
 
         views.gap(content, 12);
         card = views.card(content, "照片预览");
-        showPreview(card);
+        if (pending == null && source != null) showEditor(card);
+        else showPreview(card);
         if (info != null && info.displayExperimentsSupported()) {
             views.gap(card, 8);
             secondary(card, info.experimentalColorGray() ? "关闭彩色灰阶" : "开启彩色灰阶",
@@ -507,36 +547,42 @@ public final class MainActivity extends Activity {
             LinearLayout row = views.row();
             views.equal(row, views.button(source == null ? "选择照片" : "更换照片",
                     false, false, !uploading, this::pickImage));
-            views.gap(row, 7);
-            views.equal(row, views.button("旋转照片 90°", false, false, source != null && !uploading, () -> {
-                imageTurns = (imageTurns + 1) & 3;
-                updateImage();
-            }));
             card.addView(row, -1, -2);
             views.gap(card, 12);
             note(card, "画面适配");
             views.gap(card, 5);
-            choices(card, new String[]{"居中裁剪", "完整保留"}, crop ? 0 : 1, !uploading, choice -> {
-                if (crop != (choice == 0)) {
-                    crop = choice == 0;
+            choices(card, new String[]{"居中裁剪", "完整保留"}, editState.crop ? 0 : 1, !uploading, choice -> {
+                if (editState.crop != (choice == 0)) {
+                    editState.crop = choice == 0;
                     updateImage();
                 }
             });
             views.gap(card, 12);
-            note(card, "四色量化");
+            note(card, "墨水屏滤镜");
             views.gap(card, 5);
-            String[] algorithms = info != null && info.experimentalColorGray()
-                    ? new String[]{"Floyd–Steinberg", "Atkinson", "无抖动", "彩色灰阶"}
-                    : new String[]{"Floyd–Steinberg", "Atkinson", "无抖动"};
-            int selected = dither == PhotoCodec.Dither.R39_EXPERIMENT
-                    ? info != null && info.experimentalColorGray() ? 3
-                    : PhotoCodec.Dither.FLOYD_STEINBERG.ordinal()
-                    : dither.ordinal();
-            choices(card, algorithms, selected, !uploading, choice -> {
-                if (choice == 3 && (info == null || !info.experimentalColorGray())) return;
-                if (selected != choice) {
-                    dither = choice == 3 ? PhotoCodec.Dither.R39_EXPERIMENT
-                            : PhotoCodec.Dither.values()[choice];
+            PhotoCodec.Filter[] filters = PhotoCodec.Filter.values();
+            String[] filterLabels = new String[filters.length];
+            for (int i = 0; i < filters.length; i++) filterLabels[i] = filters[i].label;
+            choicesWrapped(card, filterLabels, filter.ordinal(), !uploading, choice -> {
+                if (filter != filters[choice]) {
+                    filter = filters[choice];
+                    updateImage();
+                }
+            });
+            views.gap(card, 12);
+            note(card, "抖动算法");
+            views.gap(card, 5);
+            PhotoCodec.Dither[] algorithms = ditherOptions();
+            String[] algorithmLabels = new String[algorithms.length];
+            int selected = -1;
+            for (int i = 0; i < algorithms.length; i++) {
+                algorithmLabels[i] = algorithms[i].label;
+                if (algorithms[i] == dither) selected = i;
+            }
+            if (selected < 0) selected = 0;
+            choicesWrapped(card, algorithmLabels, selected, !uploading, choice -> {
+                if (dither != algorithms[choice]) {
+                    dither = algorithms[choice];
                     updateImage();
                 }
             });
@@ -561,7 +607,7 @@ public final class MainActivity extends Activity {
 
         boolean currentPending = pending != null && connected() && pending.address().equals(link.address());
         boolean foreignUpload = connected() && info.uploadActive() && (!currentPending || !pending.owns(info));
-        boolean uploadReady = canSend() && !foreignUpload && (pending == null
+        boolean uploadReady = canSend() && !foreignUpload && !preparing && (pending == null
                 ? prepared != null && selectedSlot >= 0
                 : currentPending && pending.rotation() == info.rotation());
         String uploadLabel = pending == null ? "上传到墨屏" : "继续上传";
@@ -578,6 +624,91 @@ public final class MainActivity extends Activity {
             note(card, "设备槽位 " + (info.uploadSlot() + 1) + " 有未完成的上传。");
             views.gap(card, 5);
             secondary(card, "清除设备未完成的上传", canSend(), this::confirmClearRemote);
+        }
+    }
+
+    private PhotoCodec.Dither[] ditherOptions() {
+        return info != null && info.experimentalColorGray()
+                ? new PhotoCodec.Dither[]{PhotoCodec.Dither.FLOYD_STEINBERG,
+                        PhotoCodec.Dither.ATKINSON, PhotoCodec.Dither.JARVIS,
+                        PhotoCodec.Dither.BAYER_4X4, PhotoCodec.Dither.BAYER_8X8,
+                        PhotoCodec.Dither.NONE, PhotoCodec.Dither.R39_EXPERIMENT}
+                : new PhotoCodec.Dither[]{PhotoCodec.Dither.FLOYD_STEINBERG,
+                        PhotoCodec.Dither.ATKINSON, PhotoCodec.Dither.JARVIS,
+                        PhotoCodec.Dither.BAYER_4X4, PhotoCodec.Dither.BAYER_8X8,
+                        PhotoCodec.Dither.NONE};
+    }
+
+    private void showEditor(LinearLayout card) {
+        if (sourceBitmap == null) {
+            TextView empty = views.text(sourceLoading ? "正在载入照片…" : "照片加载失败，请重新选择",
+                    14, MUTED, false);
+            empty.setGravity(Gravity.CENTER);
+            empty.setBackground(views.shape(PAPER, BORDER, 12));
+            card.addView(empty, -1, views.dp(190));
+            return;
+        }
+        PhotoEditorView editor = new PhotoEditorView(this);
+        editorView = editor;
+        editor.setTargetSize(PhotoCodec.logicalWidth(targetRotation()),
+                PhotoCodec.logicalHeight(targetRotation()));
+        editor.setState(editState);
+        editor.setSource(sourceBitmap);
+        editor.setResult(preview);
+        editor.setShowResult(!showOriginal);
+        editor.setListener(new PhotoEditorView.Listener() {
+            @Override public void onEditChanged() {
+                main.removeCallbacks(editorCommit);
+                main.postDelayed(editorCommit, 350);
+            }
+
+            @Override public void onEditFinished() {
+                main.removeCallbacks(editorCommit);
+                prepareImage();
+                if (renderWhenIdle) {
+                    renderWhenIdle = false;
+                    render();
+                }
+            }
+        });
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
+        params.gravity = Gravity.CENTER_HORIZONTAL;
+        card.addView(editor, params);
+        views.gap(card, 5);
+        note(card, preparing ? "正在更新墨屏效果…" : "单指拖动，双指缩放 / 旋转");
+
+        views.gap(card, 8);
+        LinearLayout modes = views.row();
+        views.equal(modes, views.button("原图", false, showOriginal, true, () -> {
+            showOriginal = true;
+            render();
+        }));
+        views.gap(modes, 6);
+        views.equal(modes, views.button("墨屏效果", false, !showOriginal, true, () -> {
+            showOriginal = false;
+            render();
+        }));
+        card.addView(modes, -1, -2);
+
+        views.gap(card, 6);
+        LinearLayout actions = views.row();
+        views.equal(actions, views.button("重置构图", false, false, !uploading, () -> {
+            editState.reset();
+            updateImage();
+        }));
+        views.gap(actions, 6);
+        views.equal(actions, views.button("旋转 90°", false, false, !uploading, () -> {
+            editState.rotation = (editState.rotation + 90f) % 360f;
+            updateImage();
+        }));
+        card.addView(actions, -1, -2);
+
+        if (prepared != null && !preparing) {
+            views.gap(card, 5);
+            boolean r39 = R39Photo.validLength(prepared.packed().length);
+            note(card, PhotoCodec.logicalWidth(targetRotation()) + " × "
+                    + PhotoCodec.logicalHeight(targetRotation())
+                    + (r39 ? " · 彩色灰阶，16 档配方" : " · 黑 / 白 / 黄 / 红"));
         }
     }
 
@@ -1334,7 +1465,18 @@ public final class MainActivity extends Activity {
             // A temporary grant can still be used while the app is active.
         }
         source = next;
-        imageTurns = 0;
+        editState.reset();
+        showOriginal = true;
+        prepared = null;
+        preview = null;
+        renderWhenIdle = false;
+        if (sourceBitmap != null) {
+            sourceBitmap.recycle();
+            sourceBitmap = null;
+        }
+        if (imageTask != null) imageTask.cancel(false);
+        imageVersion++;
+        sourceLoading = false;
         updateImage();
     }
 
@@ -1344,24 +1486,58 @@ public final class MainActivity extends Activity {
         render();
     }
 
-    private void prepareImage() {
-        if (source == null) return;
-        if (imageTask != null) imageTask.cancel(false);
+    private void loadSource() {
+        if (source == null || sourceLoading) return;
+        sourceLoading = true;
+        preparing = true;
         int generation = ++imageVersion;
         Uri uri = source;
-        int turns = imageTurns;
+        imageWorker.submit(() -> {
+            try {
+                Bitmap bitmap = ImageEditor.load(getContentResolver(), uri);
+                post(() -> {
+                    if (generation != imageVersion) {
+                        bitmap.recycle();
+                        return;
+                    }
+                    if (sourceBitmap != null) sourceBitmap.recycle();
+                    sourceBitmap = bitmap;
+                    sourceLoading = false;
+                    prepareImage();
+                    render();
+                });
+            } catch (IOException | RuntimeException error) {
+                post(() -> {
+                    if (generation != imageVersion) return;
+                    sourceLoading = false;
+                    preparing = false;
+                    notice("无法读取此照片，请重新选择图片", true);
+                    render();
+                });
+            }
+        });
+    }
+
+    private void prepareImage() {
+        if (source == null) return;
+        if (sourceBitmap == null) {
+            if (!sourceLoading) loadSource();
+            return;
+        }
+        if (imageTask != null) imageTask.cancel(false);
+        int generation = ++imageVersion;
+        PhotoEditorView.EditorState state = editState.copy();
         int rotation = targetRotation();
-        boolean fill = crop;
         PhotoCodec.Dither algorithm = dither == PhotoCodec.Dither.R39_EXPERIMENT &&
                 (info == null || !info.experimentalColorGray())
                 ? PhotoCodec.Dither.FLOYD_STEINBERG : dither;
-        prepared = null;
-        preview = null;
+        PhotoCodec.Filter selectedFilter = filter;
+        Bitmap bitmap = sourceBitmap;
         preparing = true;
         imageTask = imageWorker.submit(() -> {
             try {
-                PhotoCodec.Result generated = ImageEditor.render(getContentResolver(), uri,
-                        turns, rotation, fill, algorithm);
+                PhotoCodec.Result generated = ImageEditor.render(bitmap, state, rotation,
+                        algorithm, selectedFilter);
                 Bitmap image = ImageEditor.preview(generated.preview(), rotation);
                 post(() -> {
                     if (generation != imageVersion) {
@@ -1371,13 +1547,18 @@ public final class MainActivity extends Activity {
                     preparing = false;
                     prepared = generated;
                     preview = image;
-                    render();
+                    if (editorView != null) editorView.setResult(image);
+                    if (editorView != null && editorView.isInteracting()) {
+                        renderWhenIdle = true;
+                    } else {
+                        render();
+                    }
                 });
-            } catch (IOException | RuntimeException error) {
+            } catch (RuntimeException error) {
                 post(() -> {
                     if (generation != imageVersion) return;
                     preparing = false;
-                    notice("无法读取此照片，请重新选择图片", true);
+                    notice("无法生成照片预览，请重新选择图片", true);
                     render();
                 });
             }
@@ -1386,7 +1567,7 @@ public final class MainActivity extends Activity {
 
 
     private void confirmUpload() {
-        if (!canSend()) return;
+        if (!canSend() || preparing) return;
         PhotoTransfer.Job job = pending;
         if (job != null) {
             if (job.address().equals(link.address()) && job.rotation() == info.rotation()) startUpload(job);
